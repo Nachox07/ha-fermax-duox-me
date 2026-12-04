@@ -62,6 +62,9 @@ class FermaxDoorbell(FermaxEntity, EventEntity):
             {
                 "access_door": payload.get(PUSH_ACCESS_DOOR),
                 "room_id": payload.get(PUSH_ROOM_ID),
+                # "push" for a real-time ring, "poll" when the call registry
+                # revealed a ring whose push never arrived.
+                "source": payload.get("source", "push"),
             },
         )
         self.async_write_ha_state()

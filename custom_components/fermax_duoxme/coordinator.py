@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
@@ -28,11 +29,25 @@ from .const import (
     DOMAIN,
     PHOTO_FETCH_DELAYS,
     PUSH_DEVICE_ID,
+    PUSH_ROOM_ID,
     PUSH_TYPE,
     PUSH_TYPE_CALL,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# Rings are remembered by RoomId so a repeated push (or the poll seeing the same
+# call) fires only once. Bounded in size and in age.
+_MAX_SEEN_ROOMS = 50
+_SEEN_ROOM_TTL = timedelta(minutes=10)
+# The poll fallback ignores calls older than this (never ring for old history)
+# and calls within this window after a ring we already fired for the device
+# (clock skew between Fermax and HA).
+_POLL_RING_MAX_AGE = timedelta(minutes=5)
+_POLL_RING_GRACE = timedelta(seconds=60)
+
+RING_SOURCE_PUSH = "push"
+RING_SOURCE_POLL = "poll"
 
 
 @dataclass
@@ -42,6 +57,8 @@ class FermaxData:
     devices: dict[str, FermaxDevice] = field(default_factory=dict)
     info: dict[str, dict[str, Any]] = field(default_factory=dict)
     calls: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    # True when the call registry was read successfully in this refresh.
+    calls_fetched: bool = False
 
 
 @dataclass
@@ -67,6 +84,14 @@ def parse_call_time(call: dict[str, Any]) -> datetime | None:
         return dt_util.parse_datetime(str(raw))
     except (ValueError, OSError, OverflowError):
         return None
+
+
+def _call_id(call: dict[str, Any]) -> str | None:
+    """Best-effort call/room id of a registry entry (field name is unverified)."""
+    for key in ("roomId", "RoomId", "callId", "id"):
+        if call.get(key):
+            return str(call[key])
+    return None
 
 
 def signal_ring(entry_id: str, device_id: str) -> str:
@@ -100,6 +125,11 @@ class FermaxDuoxmeCoordinator(DataUpdateCoordinator[FermaxData]):
         # The push listener (None when push is disabled); set by async_setup_entry.
         self.push: Any = None
         self.photos: dict[str, FermaxPhoto] = {}
+        self._seen_rooms: OrderedDict[str, datetime] = OrderedDict()
+        self._last_ring: dict[str, datetime] = {}
+        # Per device: newest call time seen at the first poll (the baseline that
+        # keeps old calls from firing as rings on startup).
+        self._poll_baseline: dict[str, datetime] = {}
 
     async def _async_update_data(self) -> FermaxData:
         data = FermaxData()
@@ -114,6 +144,7 @@ class FermaxDuoxmeCoordinator(DataUpdateCoordinator[FermaxData]):
             raise ConfigEntryAuthFailed(str(err)) from err
         except FermaxApiError as err:
             raise UpdateFailed(str(err)) from err
+        self._async_poll_rings(data)
         return data
 
     async def _async_fetch_info(self, device: FermaxDevice, data: FermaxData) -> None:
@@ -137,6 +168,7 @@ class FermaxDuoxmeCoordinator(DataUpdateCoordinator[FermaxData]):
         except FermaxApiError as err:
             _LOGGER.debug("call registry unavailable: %s", err)
             return
+        data.calls_fetched = True
         for call in calls:
             data.calls.setdefault(str(call.get("deviceId")), []).append(call)
         for device_id, device_calls in data.calls.items():
@@ -175,20 +207,88 @@ class FermaxDuoxmeCoordinator(DataUpdateCoordinator[FermaxData]):
             # Push came up late or the token rotated: pick up calls right away.
             self.hass.async_create_task(self.async_request_refresh())
 
+    def _is_duplicate_room(self, room_id: str, now: datetime) -> bool:
+        """Remember ``room_id``; True if it already rang within the TTL."""
+        for key in [k for k, t in self._seen_rooms.items() if now - t > _SEEN_ROOM_TTL]:
+            del self._seen_rooms[key]
+        if room_id in self._seen_rooms:
+            return True
+        self._seen_rooms[room_id] = now
+        while len(self._seen_rooms) > _MAX_SEEN_ROOMS:
+            self._seen_rooms.popitem(last=False)
+        return False
+
     @callback
-    def async_handle_push(self, payload: dict[str, Any]) -> None:
-        """React to a push from the DuoxMe backend."""
-        if payload.get(PUSH_TYPE) != PUSH_TYPE_CALL:
-            return
-        device_id = str(payload.get(PUSH_DEVICE_ID) or "")
+    def _fire_ring(
+        self, device_id: str, payload: dict[str, Any], source: str, now: datetime
+    ) -> None:
+        self._last_ring[device_id] = now
         async_dispatcher_send(
-            self.hass, signal_ring(self.config_entry.entry_id, device_id), payload
+            self.hass,
+            signal_ring(self.config_entry.entry_id, device_id),
+            {**payload, "source": source},
         )
         # The photo lands in the call registry a little after the ring.
         for delay in PHOTO_FETCH_DELAYS:
             self.config_entry.async_on_unload(
                 async_call_later(self.hass, delay, self._async_refresh_later)
             )
+
+    @callback
+    def async_handle_push(self, payload: dict[str, Any]) -> None:
+        """React to a push from the DuoxMe backend."""
+        if payload.get(PUSH_TYPE) != PUSH_TYPE_CALL:
+            return
+        device_id = str(payload.get(PUSH_DEVICE_ID) or "")
+        now = dt_util.utcnow()
+        room_id = payload.get(PUSH_ROOM_ID)
+        if room_id and self._is_duplicate_room(str(room_id), now):
+            _LOGGER.debug("Ignoring repeated ring push for room %s", room_id)
+            return
+        self._fire_ring(device_id, payload, RING_SOURCE_PUSH, now)
+
+    @callback
+    def _async_poll_rings(self, data: FermaxData) -> None:
+        """Fire a ring for a registry call that no push announced.
+
+        Fallback for a lost push. The first poll only sets a baseline, so calls
+        already in the registry never fire; later, a call counts only if it is
+        newer than the baseline, recent, not already seen by room/call id, and
+        not within the grace window of a ring already fired for the device.
+        """
+        if self.app_token is None or not data.calls_fetched:
+            return
+        now = dt_util.utcnow()
+        for device_id in {*data.devices, *data.calls}:
+            calls = data.calls.get(device_id, [])
+            newest = max(
+                (t for t in map(parse_call_time, calls) if t is not None), default=None
+            )
+            baseline = self._poll_baseline.get(device_id)
+            if baseline is None:
+                # First sight of this device: remember history, fire nothing.
+                self._poll_baseline[device_id] = newest or now
+                continue
+            for call in sorted(
+                calls, key=lambda c: parse_call_time(c) or dt_util.utc_from_timestamp(0)
+            ):
+                call_time = parse_call_time(call)
+                if call_time is None or call_time <= baseline:
+                    continue
+                baseline = max(baseline, call_time)
+                if now - call_time > _POLL_RING_MAX_AGE:
+                    continue
+                last = self._last_ring.get(device_id)
+                if last is not None and call_time <= last + _POLL_RING_GRACE:
+                    continue
+                room_id = _call_id(call)
+                if room_id and self._is_duplicate_room(room_id, now):
+                    continue
+                _LOGGER.debug("Firing ring from the call registry for %s", device_id)
+                self._fire_ring(
+                    device_id, {PUSH_ROOM_ID: room_id}, RING_SOURCE_POLL, now
+                )
+            self._poll_baseline[device_id] = baseline
 
     async def _async_refresh_later(self, _now: datetime) -> None:
         await self.async_request_refresh()
