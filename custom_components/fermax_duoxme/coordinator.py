@@ -97,6 +97,8 @@ class FermaxDuoxmeCoordinator(DataUpdateCoordinator[FermaxData]):
         self.client = client
         # FCM token from the push listener; the call registry is keyed by it.
         self.app_token: str | None = None
+        # The push listener (None when push is disabled); set by async_setup_entry.
+        self.push: Any = None
         self.photos: dict[str, FermaxPhoto] = {}
 
     async def _async_update_data(self) -> FermaxData:
@@ -163,6 +165,15 @@ class FermaxDuoxmeCoordinator(DataUpdateCoordinator[FermaxData]):
             self.photos[device_id] = FermaxPhoto(
                 photo_id, image, parse_call_time(latest)
             )
+
+    @callback
+    def async_set_app_token(self, token: str) -> None:
+        """The push listener (re)registered; the registry is keyed by this token."""
+        changed = token != self.app_token
+        self.app_token = token
+        if changed and self.data is not None:
+            # Push came up late or the token rotated: pick up calls right away.
+            self.hass.async_create_task(self.async_request_refresh())
 
     @callback
     def async_handle_push(self, payload: dict[str, Any]) -> None:

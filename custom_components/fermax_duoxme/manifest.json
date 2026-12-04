@@ -10,7 +10,7 @@
   "iot_class": "cloud_push",
   "issue_tracker": "https://github.com/PedroGrilo/ha-fermax-duox-me/issues",
   "requirements": [
-    "firebase-messaging>=0.4.4"
+    "firebase-messaging>=0.4.4,<0.5"
   ],
   "version": "1.2.0"
 }

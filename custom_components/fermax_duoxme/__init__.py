@@ -61,21 +61,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: FermaxConfigEntry) -> bo
     )
 
     # Push gives real-time rings and the token the call registry is keyed by.
-    # It is optional: without it the doors, sensors and buttons still work.
+    # It is optional (without it doors, sensors and buttons still work) and
+    # self-healing: a failed start or a dead listener is retried until unload.
     if push_supported():
-        push = FermaxPushListener(hass, entry, client, coordinator.async_handle_push)
-        try:
-            await push.async_start()
-        except Exception:  # noqa: BLE001 - FCM/library errors vary
-            _LOGGER.warning(
-                "Doorbell push notifications unavailable; ring events and "
-                "call photos are disabled",
-                exc_info=True,
-            )
-            await push.async_stop()
-        else:
-            coordinator.app_token = push.app_token
-            entry.async_on_unload(push.async_stop)
+        push = FermaxPushListener(
+            hass,
+            entry,
+            client,
+            coordinator.async_handle_push,
+            coordinator.async_set_app_token,
+        )
+        coordinator.push = push
+        entry.async_on_unload(push.async_stop)
+        await push.async_start()
 
     await coordinator.async_config_entry_first_refresh()
 

@@ -22,8 +22,9 @@ async def async_setup_entry(
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     coordinator = entry.runtime_data
-    if coordinator.app_token is None:
-        # Push isn't running, so there is nothing to report rings from.
+    if coordinator.push is None:
+        # Push is disabled (no FCM key), so there is nothing to report rings from.
+        # Otherwise create the entity even if push is still coming up.
         return
     async_add_entities(
         FermaxDoorbell(coordinator, device.device_id)
