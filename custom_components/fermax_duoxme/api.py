@@ -233,15 +233,24 @@ class FermaxDuoxmeClient:
                 OAUTH_URL, data=data, headers=headers, timeout=_REQUEST_TIMEOUT
             ) as resp:
                 if resp.status in (400, 401, 403):
-                    text = await resp.text()
-                    raise FermaxAuthError(f"OAuth rejected ({resp.status}): {text}")
+                    # Log the OAuth error code only, never the raw body.
+                    code = ""
+                    try:
+                        err_body = await resp.json(content_type=None)
+                        if isinstance(err_body, dict):
+                            code = str(err_body.get("error") or "")[:64]
+                    except (ClientError, ValueError):
+                        pass
+                    raise FermaxAuthError(
+                        f"OAuth rejected ({resp.status}{': ' + code if code else ''})"
+                    )
                 resp.raise_for_status()
                 body = await resp.json(content_type=None)
         except (ClientError, TimeoutError, ValueError) as err:
             raise FermaxApiError(f"OAuth request failed: {err}") from err
 
         if not isinstance(body, dict):
-            raise FermaxApiError(f"Unexpected OAuth response: {body!r}")
+            raise FermaxApiError(f"Unexpected OAuth response type {type(body).__name__}")
         access = body.get("access_token")
         refresh = body.get("refresh_token")
         if not access or not refresh:
@@ -303,7 +312,8 @@ class FermaxDuoxmeClient:
                 method, path, json=json, params=params, retry_auth=False
             )
         if status >= 400:
-            raise FermaxApiError(f"{method} {path} -> {status}: {text}")
+            # Status only: the body is not logged (it may echo identifiers).
+            raise FermaxApiError(f"{method} {path} -> {status}")
         if not text:
             return None
         try:
