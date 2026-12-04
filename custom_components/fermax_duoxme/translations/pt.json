@@ -52,6 +52,9 @@
     "binary_sensor": {
       "connectivity": {
         "name": "Conectividade"
+      },
+      "push_listener": {
+        "name": "Listener de push"
       }
     },
     "button": {
