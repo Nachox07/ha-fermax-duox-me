@@ -4,6 +4,10 @@ Custom integration for the **Fermax DuoxMe** (a.k.a. Fermax Blue) video door
 entry system. It talks to the same cloud API the official Android app uses, so
 it works without any extra hardware.
 
+> Fork of [PedroGrilo/ha-fermax-duox-me](https://github.com/PedroGrilo/ha-fermax-duox-me)
+> (original integration by **@PedroGrilo**), maintained at
+> [Nachox07/ha-fermax-duox-me](https://github.com/Nachox07/ha-fermax-duox-me).
+>
 > Reverse-engineered from `com.fermax.blue.app` 4.4.1. Unofficial — not
 > affiliated with or endorsed by Fermax. Use with your own account.
 
@@ -16,6 +20,7 @@ it works without any extra hardware.
 | `button` | `Auto-on` per device | Auto-answer calls. *Best-effort* (disabled by default). |
 | `sensor` | Connection state, Last call, Wi-Fi signal | Last call comes from the call registry (needs push). |
 | `binary_sensor` | Connectivity | Device online/offline. |
+| `binary_sensor` | Push listener (diagnostic) | On only while the push listener is connected; attributes `last_push`, `restarts`. |
 | `event` | Doorbell per device | Fires `ring` the moment someone calls (needs push). |
 | `image` | Last call photo per device | Photocaller snapshot of the latest call (needs push + photocaller on). |
 
@@ -45,7 +50,7 @@ backend keys by that push token. Notes:
 
 ### HACS (custom repository)
 1. HACS → Integrations → ⋮ → *Custom repositories*.
-2. Add `https://github.com/PedroGrilo/ha-fermax-duox-me`, category **Integration**.
+2. Add `https://github.com/Nachox07/ha-fermax-duox-me`, category **Integration**.
 3. Install **Fermax DuoxMe**, then restart Home Assistant.
 
 ### Manual
@@ -88,3 +93,22 @@ logger:
   logs:
     custom_components.fermax_duoxme: debug
 ```
+
+## Fork changes (1.3.0)
+Based on upstream 1.2.0 by @PedroGrilo, plus:
+
+- The push listener is supervised: if it stops for any reason, or push setup
+  fails at startup, it is restarted with a 10 s to 5 min backoff until the entry
+  unloads. The doorbell event entity is always created.
+- A rotated FCM token is re-registered with Fermax at runtime.
+- Stopping the integration stops the push client in every state.
+- Repeated pushes for the same `RoomId` fire one ring. The doorbell event has a
+  `source` attribute: `push`, or `poll` when the call registry revealed a ring
+  whose push never arrived (only recent calls, never history on startup).
+- New diagnostic `binary_sensor` "Push listener".
+- Logs carry selected fields only, not push payloads or server bodies.
+- Call photo downloads require https and are capped at 5 MB.
+- Includes the DuoxMe push-decryption fix and the photo `image`/`url` handling;
+  `firebase-messaging` is pinned to `>=0.4.4,<0.5` because the decryption fix
+  uses a private method of the library.
+- Tests: `pip install -r requirements_test.txt && pytest`.

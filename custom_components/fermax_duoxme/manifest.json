@@ -5,12 +5,12 @@
     "@PedroGrilo"
   ],
   "config_flow": true,
-  "documentation": "https://github.com/PedroGrilo/ha-fermax-duox-me",
+  "documentation": "https://github.com/Nachox07/ha-fermax-duox-me",
   "integration_type": "hub",
   "iot_class": "cloud_push",
-  "issue_tracker": "https://github.com/PedroGrilo/ha-fermax-duox-me/issues",
+  "issue_tracker": "https://github.com/Nachox07/ha-fermax-duox-me/issues",
   "requirements": [
     "firebase-messaging>=0.4.4,<0.5"
   ],
-  "version": "1.2.0"
+  "version": "1.3.0"
 }
