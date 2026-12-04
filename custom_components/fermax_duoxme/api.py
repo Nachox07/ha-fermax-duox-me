@@ -15,12 +15,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import ipaddress
 import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from json import loads as json_loads
 from typing import Any
+from urllib.parse import urlsplit
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
 
@@ -47,6 +49,22 @@ _LOGGER = logging.getLogger(__name__)
 _TOKEN_EXPIRY_MARGIN = 60
 
 _REQUEST_TIMEOUT = ClientTimeout(total=20)
+
+# Photos fetched from a server-supplied URL: size cap and redirect limit.
+MAX_PHOTO_BYTES = 5 * 1024 * 1024
+_PHOTO_MAX_REDIRECTS = 3
+
+
+def _is_safe_photo_url(url: str) -> bool:
+    """https only, with a host that is not a literal loopback/private address."""
+    parts = urlsplit(url)
+    if parts.scheme != "https" or not parts.hostname:
+        return False
+    try:
+        addr = ipaddress.ip_address(parts.hostname)
+    except ValueError:
+        return parts.hostname.lower() != "localhost"
+    return addr.is_global
 
 
 class FermaxError(Exception):
@@ -451,11 +469,32 @@ class FermaxDuoxmeClient:
             "GET", "callmanager/api/v1/photocall", params={"photoId": photo_id}
         )
         if not isinstance(data, dict):
+            _LOGGER.warning(
+                "photocall %s: unexpected response type %s", photo_id, type(data).__name__
+            )
             return None
-        # The backend now returns the photo as "image": {"data", "type"};
-        # older responses used "base64Image" with the same shape.
-        encoded = (data.get("base64Image") or data.get("image") or {}).get("data")
+        # The backend returns the photo as "image" (inline base64, or a dict with
+        # "data"), older responses as "base64Image", and now sometimes as a "url"
+        # to download. Accept all of them.
+        img = data.get("base64Image") or data.get("image")
+        encoded = (
+            img.get("data") if isinstance(img, dict) else img if isinstance(img, str) else None
+        )
+        url = data.get("url")
+        if not encoded and isinstance(url, str):
+            body = await self._download_photo(photo_id, url)
+            if body is not None:
+                if body[:3] == b"\xff\xd8\xff" or body[:8] == b"\x89PNG\r\n\x1a\n":
+                    return body
+                encoded = body.decode(errors="ignore")
         if not encoded:
+            _LOGGER.warning(
+                "photocall %s: no photo found; keys=%s image=%s url=%s",
+                photo_id,
+                sorted(data),
+                type(data.get("image")).__name__,
+                "yes" if url else "no",
+            )
             return None
         # Tolerate a data-URI prefix ("data:image/jpeg;base64,...").
         encoded = encoded.split(",", 1)[-1]
@@ -463,6 +502,41 @@ class FermaxDuoxmeClient:
             return base64.b64decode(encoded)
         except (binascii.Error, ValueError) as err:
             raise FermaxApiError(f"Invalid photo data for {photo_id}: {err}") from err
+
+    async def _download_photo(self, photo_id: str, url: str) -> bytes | None:
+        """Fetch a server-supplied photo URL: https only, size-capped.
+
+        Redirects are followed by hand so every hop is checked too. The Fermax
+        bearer token is never sent. Returns None when the URL is refused.
+        """
+        for _hop in range(_PHOTO_MAX_REDIRECTS + 1):
+            if not _is_safe_photo_url(url):
+                _LOGGER.warning("photocall %s: refusing non-https or local photo URL", photo_id)
+                return None
+            try:
+                async with self._session.get(
+                    url, timeout=_REQUEST_TIMEOUT, allow_redirects=False
+                ) as resp:
+                    if resp.status in (301, 302, 303, 307, 308):
+                        url = str(resp.headers.get("Location") or "")
+                        continue
+                    if resp.status >= 400:
+                        return None
+                    length = resp.content_length
+                    if length is not None and length > MAX_PHOTO_BYTES:
+                        _LOGGER.warning("photocall %s: photo too large (%s bytes)", photo_id, length)
+                        return None
+                    body = bytearray()
+                    async for chunk in resp.content.iter_chunked(64 * 1024):
+                        body.extend(chunk)
+                        if len(body) > MAX_PHOTO_BYTES:
+                            _LOGGER.warning("photocall %s: photo exceeds the size cap", photo_id)
+                            return None
+                    return bytes(body)
+            except (ClientError, TimeoutError) as err:
+                raise FermaxApiError(f"photo download {photo_id}: {err}") from err
+        _LOGGER.warning("photocall %s: too many redirects", photo_id)
+        return None
 
     async def async_set_photocaller(self, device_id: str, enabled: bool) -> Any:
         """PUT /deviceaction/api/v1/{deviceId}/photocaller?value=<bool> (best-effort)."""
