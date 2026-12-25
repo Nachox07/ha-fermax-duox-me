@@ -51,6 +51,8 @@ _TICK = 2.0
 # huge count only means hour-long sleeps. Give up after ~10 minutes and let our
 # supervisor start a fresh client instead.
 _CONNECTION_RETRY_COUNT = 8
+# How long the read loop rests while the connection is being rebuilt or has just died.
+_READ_PAUSE = 1.0
 
 
 def _b64_clean(value: str, key: str) -> str:
@@ -93,6 +95,27 @@ class _DuoxmeFcmPushClient(FcmPushClient):
                 type(err).__name__,
             )
             return b"{}"
+
+    async def _receive_msg(self) -> Any:
+        """Read the next message without ever starving the event loop.
+
+        asyncio re-raises a dead stream's error at once on every read. In
+        firebase-messaging 0.4.5, while the monitor task is reconnecting, ``_listen``
+        keeps reading the old stream and its own ``_reset()`` returns straight away, so
+        the loop never yields and all of Home Assistant freezes until it is killed.
+        Fixed upstream in firebase-messaging PR 36, not released.
+        """
+        if self.reset_lock is not None and self.reset_lock.locked():
+            await asyncio.sleep(_READ_PAUSE)
+            return None
+        reader = self.reader
+        try:
+            return await super()._receive_msg()
+        except (OSError, EOFError):
+            await asyncio.sleep(_READ_PAUSE)
+            if self.reader is not reader:
+                return None  # already reconnected by the monitor task
+            raise
 
 
 def push_supported() -> bool:

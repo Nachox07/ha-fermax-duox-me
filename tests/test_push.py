@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from firebase_messaging import FcmPushClientConfig, FcmRegisterConfig
+from firebase_messaging.fcmpushclient import FcmPushClientRunState
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.fermax_duoxme import push as push_mod
@@ -178,3 +181,97 @@ async def test_rotated_token_is_reregistered_and_propagated(hass, fake_fcm):
 def test_decrypt_failure_does_not_raise():
     out = push_mod._DuoxmeFcmPushClient._decrypt_raw_data({}, "bad", "bad", b"")
     assert out == b"{}"
+
+
+class _Stream(asyncio.StreamReader):
+    """Counts reads on a dead stream and breaks an endless read loop."""
+
+    dead_reads = 0
+
+    async def readexactly(self, n):
+        if self.exception() is not None:
+            self.dead_reads += 1
+            if self.dead_reads > 50:
+                raise RuntimeError("endless loop reading a dead stream")
+        return await super().readexactly(n)
+
+
+class _Writer:
+    def write(self, _data): ...
+    def close(self): ...
+    async def drain(self): ...
+    async def wait_closed(self): ...
+
+
+class _LocalClient(push_mod._DuoxmeFcmPushClient):
+    """The real client on in-memory streams; reconnecting takes a moment."""
+
+    def __init__(self):
+        super().__init__(
+            lambda *_a: None,
+            FcmRegisterConfig(
+                project_id="p", app_id="a", api_key="k", messaging_sender_id="1"
+            ),
+            config=FcmPushClientConfig(
+                abort_on_sequential_error_count=None, reset_interval=0.01
+            ),
+        )
+        self.streams: list[_Stream] = []
+
+    async def _open_connection(self, **_kw):
+        if self.streams:
+            await asyncio.sleep(0.1)
+        self.streams.append(_Stream())
+        return self.streams[-1], _Writer()
+
+    async def _login(self):
+        self.last_login_time = self.last_message_time = time.time()
+        self.run_state = FcmPushClientRunState.STARTED
+
+
+@pytest.fixture
+async def local_client(monkeypatch):
+    monkeypatch.setattr(push_mod, "_READ_PAUSE", 0.02)
+    client = _LocalClient()
+    await client.start()
+    while not client.streams or not client.is_started():
+        await asyncio.sleep(0.01)
+    yield client
+    await push_mod._async_stop_client(client)
+
+
+async def test_dead_stream_does_not_spin_while_another_task_reconnects(local_client):
+    reconnect = asyncio.create_task(local_client._reset())
+    # The library only pauses while RESETTING; the loop spun once it was connecting.
+    while local_client.run_state != FcmPushClientRunState.STARTING_CONNECTION:
+        await asyncio.sleep(0)
+    dead = local_client.streams[0]
+    dead.set_exception(TimeoutError("SSL shutdown timed out"))
+    await asyncio.wait_for(reconnect, 5)
+    await asyncio.sleep(0.05)
+    assert dead.dead_reads <= 2
+    assert len(local_client.streams) == 2
+    assert local_client.do_listen and local_client.is_started()
+
+
+async def test_lost_connection_is_rebuilt_by_the_listener_itself(local_client):
+    dead = local_client.streams[0]
+    dead.set_exception(ConnectionResetError())
+    async with asyncio.timeout(5):
+        while len(local_client.streams) < 2 or not local_client.is_started():
+            await asyncio.sleep(0.01)
+    assert dead.dead_reads <= 2
+    assert local_client.do_listen
+
+
+async def test_stop_finishes_while_the_connection_is_being_rebuilt(local_client):
+    reconnect = asyncio.create_task(local_client._reset())
+    local_client.tasks.append(reconnect)
+    while local_client.run_state != FcmPushClientRunState.STARTING_CONNECTION:
+        await asyncio.sleep(0)
+    local_client.streams[0].set_exception(TimeoutError("SSL shutdown timed out"))
+    await asyncio.sleep(0.03)
+    assert local_client.reset_lock.locked()
+    await asyncio.wait_for(push_mod._async_stop_client(local_client), 5)
+    assert all(task.done() for task in local_client.tasks)
+    assert not local_client.reset_lock.locked()

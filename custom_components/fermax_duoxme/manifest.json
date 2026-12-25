@@ -12,5 +12,5 @@
   "requirements": [
     "firebase-messaging>=0.4.4,<0.5"
   ],
-  "version": "1.3.0"
+  "version": "1.3.1"
 }
