@@ -8,6 +8,7 @@ token is what the call registry -- and so the photocaller photos -- is keyed by.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable
 from typing import Any
@@ -32,6 +33,19 @@ _LOGGER = logging.getLogger(__name__)
 
 # How many delivered message ids to remember, so a restart doesn't replay them.
 _MAX_PERSISTENT_IDS = 50
+
+
+class _PushClient(FcmPushClient):
+    """The library's client, without its busy loop on a dead connection."""
+
+    async def _receive_msg(self) -> Any:
+        # firebase-messaging 0.4.5: while the monitor task is reconnecting, the listen
+        # loop keeps reading the old connection. Every read fails at once and nothing
+        # yields, so all of Home Assistant freezes. Wait for the new connection instead.
+        if self.reset_lock is not None and self.reset_lock.locked():
+            await asyncio.sleep(1)
+            return None
+        return await super()._receive_msg()
 
 
 def push_supported() -> bool:
@@ -79,7 +93,7 @@ class FermaxPushListener:
 
         Raises on failure; the caller decides whether that is fatal.
         """
-        self._push = FcmPushClient(
+        self._push = _PushClient(
             self._handle_message,
             FcmRegisterConfig(
                 project_id=FCM_PROJECT_ID,
